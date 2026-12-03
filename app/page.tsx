@@ -43,10 +43,33 @@ const kind = (v: string) => {
 };
 const isHeader = (k: string) => (v: unknown) =>
   aliases[k].some((a) => head(a) === head(v));
+// 원본 셀의 배경색(RGB). 색이 없거나 테마 색이면 빈 문자열
+function fillOf(cell: XLSX.CellObject | undefined) {
+  const s = cell?.s as { patternType?: string; fgColor?: { rgb?: string } } | undefined;
+  if (s?.patternType !== "solid" || !s.fgColor?.rgb) return "";
+  const rgb = s.fgColor.rgb.slice(-6).toUpperCase();
+  return rgb === "FFFFFF" ? "" : rgb;
+}
+// 엑셀 기본 셀 스타일(나쁨·보통·좋음)은 글자색도 함께 맞춤
+const styleFontColors: Record<string, string> = {
+  FFC7CE: "9C0006",
+  FFEB9C: "9C5700",
+  C6EFCE: "006100",
+};
+// 상담 행별 원본 배경색 (키: 상담일자·상담구분 등)
+const rowFills = new WeakMap<R, Record<string, string>>();
 function readSheet(wb: XLSX.WorkBook, sheetName: string, headerKeys: string[]) {
-  const data = XLSX.utils.sheet_to_json<unknown[]>(
-    wb.Sheets[sheetName],
-    { header: 1, defval: "", raw: false },
+  const ws = wb.Sheets[sheetName];
+  // blankrows: 행 번호와 시트 행이 어긋나지 않도록 빈 행도 유지
+  const data = XLSX.utils.sheet_to_json<unknown[]>(ws, {
+    header: 1,
+    defval: "",
+    raw: false,
+    blankrows: true,
+  });
+  const start = XLSX.utils.decode_range(ws["!ref"] ?? "A1").s;
+  const fills = data.map((row, r) =>
+    row.map((_, c) => fillOf(ws[XLSX.utils.encode_cell({ r: start.r + r, c: start.c + c })])),
   );
   // 제목 행("2026. 09월 상담이력관리") 아래에 있는 헤더 행을 찾음
   const headerRow = data.findIndex((r) => headerKeys.every((k) => r.some(isHeader(k))));
@@ -54,7 +77,7 @@ function readSheet(wb: XLSX.WorkBook, sheetName: string, headerKeys: string[]) {
   if (i < 0) throw Error(`${sheetName} 시트에 데이터가 없습니다.`);
   // 헤더 위 제목 행 텍스트 (날짜가 없을 때 월 추출용)
   const title = data.slice(0, i).flat().map(norm).filter(Boolean).join(" ");
-  return { headers: data[i].map(norm), data: data.slice(i + 1), title };
+  return { headers: data[i].map(norm), data: data.slice(i + 1), fills: fills.slice(i + 1), title };
 }
 
 // "2026-11-03", "2026. 11월" 등에서 연·월 추출
@@ -94,20 +117,22 @@ function source(p: ReturnType<typeof readSheet>) {
     if (ix[k] < 0 && !optionalKeys.includes(k)) throw Error(`필수 열을 찾을 수 없습니다: ${k}`);
   });
   return p.data
-    .filter((r) => r.some((v) => norm(v)))
-    .map(
-      (r) =>
-        Object.fromEntries(
-          keys.map((k) => [
-            k,
-            ix[k] < 0
-              ? ""
-              : k === "상담내용"
-                ? formatContent(norm(r[ix[k]]))
-                : norm(r[ix[k]]),
-          ]),
-        ) as R,
-    );
+    .map((r, i) => ({ r, fill: p.fills[i] ?? [] }))
+    .filter(({ r }) => r.some((v) => norm(v)))
+    .map(({ r, fill }) => {
+      const row = Object.fromEntries(
+        keys.map((k) => [
+          k,
+          ix[k] < 0
+            ? ""
+            : k === "상담내용"
+              ? formatContent(norm(r[ix[k]]))
+              : norm(r[ix[k]]),
+        ]),
+      ) as R;
+      rowFills.set(row, Object.fromEntries(keys.map((k) => [k, ix[k] < 0 ? "" : (fill[ix[k]] ?? "")])));
+      return row;
+    });
 }
 function assign(p: ReturnType<typeof readSheet>) {
   const c = p.headers.findIndex(isHeader("상담자명")),
@@ -136,6 +161,7 @@ function sheet(
   rows: string[][],
   color = "F7C85E",
   highlightRows = new Set<number>(),
+  cellFills: string[][] = [],
 ) {
   const ws = XLSX.utils.aoa_to_sheet([[title], [], headers, ...rows]);
   ws["!merges"] = [{ s: { r: 0, c: 0 }, e: { r: 0, c: headers.length - 1 } }];
@@ -175,9 +201,14 @@ function sheet(
         return;
       }
       // 짧은 값 열(우선순위·상담자·날짜·분류)만 가운데, 나머지는 왼쪽 정렬
+      const fill = cellFills[ri]?.[c];
       if (x)
         x.s = {
           border,
+          ...(fill && {
+            fill: { fgColor: { rgb: fill } },
+            ...(styleFontColors[fill] && { font: { color: { rgb: styleFontColors[fill] } } }),
+          }),
           alignment:
             headers[c] === "상담내용"
               ? { horizontal: "left", vertical: "top", wrapText: true }
@@ -207,6 +238,57 @@ function sheet(
     }),
   ];
   return ws;
+}
+
+// 글자 폭 계산 (한글·전각 문자는 영문의 약 2배)
+const textWidth = (v: string) =>
+  [...v].reduce((w, ch) => w + (/[\u1100-\u11ff\u2e80-\ua4cf\uac00-\ud7af\uf900-\ufaff\uff00-\uffef]/.test(ch) ? 1.8 : 1), 0);
+// 자동 맞춤 대신 고정할 열 너비 (엑셀 "열 너비" 창에 보이는 값 기준)
+const fixedWidths: [string, number][] = [
+  ["상담일시", 13.14],
+  ["고객사명", 35.43],
+  ["우선순위", 11.57],
+  ["협력사명", 44.57], // "협력사명 (시장)", "협력사명 (대기업)" 포함
+];
+// 엑셀의 "열 너비 자동 맞춤"·"행 높이 자동 맞춤"과 같은 효과
+function autofit(ws: XLSX.WorkSheet) {
+  const range = XLSX.utils.decode_range(ws["!ref"] ?? "A1");
+  // 제목처럼 병합된 셀은 열 너비 계산에서 제외
+  const merged = new Set<string>();
+  (ws["!merges"] ?? []).forEach((m) => {
+    for (let r = m.s.r; r <= m.e.r; r++)
+      for (let c = m.s.c; c <= m.e.c; c++) merged.add(XLSX.utils.encode_cell({ r, c }));
+  });
+  const widths: number[] = [];
+  const contentRows = new Set<number>();
+  Object.keys(ws).forEach((address) => {
+    if (address.startsWith("!") || merged.has(address)) return;
+    const text = String(ws[address].v ?? "");
+    if (!text.trim()) return;
+    const { r, c } = XLSX.utils.decode_cell(address);
+    contentRows.add(r);
+    const bold = (ws[address].s as { font?: { bold?: boolean } } | undefined)?.font?.bold;
+    const w = Math.max(...text.split("\n").map(textWidth)) * (bold ? 1.1 : 1);
+    widths[c] = Math.max(widths[c] ?? 0, w);
+  });
+  const prev = ws["!cols"] ?? [];
+  // 필터 버튼·여백을 위해 +3, 너무 긴 상담내용은 100에서 줄바꿈
+  ws["!cols"] = Array.from({ length: range.e.c + 1 }, (_, c) => ({
+    wch: widths[c] ? Math.min(100, Math.max(8, Math.ceil(widths[c] + 3))) : (prev[c]?.wch ?? 8),
+  }));
+  // 헤더가 고정 너비 대상이면 그 값으로 덮어씀 (+5/7은 엑셀이 저장할 때 붙이는 여백)
+  Object.keys(ws).forEach((address) => {
+    if (address.startsWith("!") || merged.has(address)) return;
+    // 굵은 글씨(헤더) 칸만 대상으로, 상담 내용 값은 무시
+    if (!(ws[address].s as { font?: { bold?: boolean } } | undefined)?.font?.bold) return;
+    const name = head(ws[address].v);
+    const fixed = fixedWidths.find(([key]) => name.startsWith(key));
+    if (fixed) ws["!cols"]![XLSX.utils.decode_cell(address).c] = { width: fixed[1] + 5 / 7 };
+  });
+  // 내용이 있는 행은 높이를 지정하지 않아 엑셀이 자동으로 맞춤 (제목·빈 간격 행만 고정)
+  const rowInfo = ws["!rows"] ?? [];
+  contentRows.forEach((r) => delete rowInfo[r]);
+  ws["!rows"] = rowInfo;
 }
 
 function mainSummarySheet(title: string, left: string[][], complaints: string[][]) {
@@ -345,6 +427,7 @@ export default function Home() {
       const wb = XLSX.read(await file.arrayBuffer(), {
           type: "array",
           cellDates: true,
+          cellStyles: true, // 원본 셀 배경색을 읽기 위해 필요
         }),
         consultationSheet = findSheet(wb, "상담내역", 0),
         assignmentSheet = findSheet(wb, "담당고객사", 1);
@@ -430,6 +513,16 @@ export default function Home() {
           r.상담내용,
           r.협력사명,
         ]),
+        undefined,
+        undefined,
+        // 원본 파일의 셀 배경색(클레임=보통, 중대=나쁨 등)을 그대로 옮김
+        rows.map((r) => {
+          const f = rowFills.get(r) ?? {};
+          return [
+            f.고객사명, f.상담명, f.상담자명, f.상담일자, f.상담구분,
+            f.우선순위, f.분류, f.상담내용, f.협력사명,
+          ].map((v) => v ?? "");
+        }),
       ),
       "전체",
     );
@@ -585,6 +678,7 @@ export default function Home() {
         const cell = ws[address];
         cell.s = { ...cell.s, font: { ...cell.s?.font, name: "맑은 고딕" } };
       });
+      autofit(ws);
     });
     XLSX.writeFile(wb, `VOC_${period.replace(/[ .]/g, "")}.xlsx`);
   }
