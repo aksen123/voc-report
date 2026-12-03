@@ -295,6 +295,24 @@ function partnerSummarySheet(
   });
   return ws;
 }
+// 브라우저·엑셀 라이브러리의 영문 오류를 한글 안내로 바꿈
+function errorMessage(e: unknown) {
+  const reselect = "\n엑셀에서 파일을 저장하고 닫은 뒤 파일을 다시 선택해주세요.";
+  if (e instanceof DOMException) {
+    if (e.name === "NotReadableError")
+      return `파일을 선택한 뒤 파일이 수정·저장되었거나 다른 프로그램(엑셀, OneDrive 동기화 등)이 사용 중이라 읽을 수 없습니다.${reselect}`;
+    if (e.name === "NotFoundError")
+      return "선택한 파일을 찾을 수 없습니다. 파일이 이동되거나 삭제되었는지 확인한 뒤 다시 선택해주세요.";
+    return `파일을 읽지 못했습니다.${reselect}`;
+  }
+  const text = e instanceof Error ? e.message : "";
+  if (/[가-힣]/.test(text)) return text;
+  if (/password|encrypt/i.test(text))
+    return "암호가 걸린 파일은 읽을 수 없습니다. 엑셀에서 암호를 해제하고 저장한 뒤 다시 선택해주세요.";
+  if (/unsupported|zip|corrupt|invalid|signature|cfb/i.test(text))
+    return "엑셀 파일 형식을 읽을 수 없습니다. 파일이 손상되지 않았는지 확인하고, 엑셀에서 .xlsx 형식으로 다시 저장한 뒤 선택해주세요.";
+  return "파일을 처리하는 중 오류가 발생했습니다. 파일 형식(.xlsx)과 시트 구성을 확인한 뒤 다시 시도해주세요.";
+}
 export default function Home() {
   const [file, setFile] = useState<File | null>(null),
     [rows, setRows] = useState<R[]>([]),
@@ -358,7 +376,8 @@ export default function Home() {
       );
     } catch (e) {
       setRows([]);
-      setMsg(e instanceof Error ? e.message : "파일을 읽지 못했습니다.");
+      if (e instanceof DOMException) setFile(null);
+      setMsg(errorMessage(e));
     }
   }
   function download() {
@@ -643,7 +662,11 @@ function Box({
         className="sr-only"
         type="file"
         accept=".xlsx,.xls"
-        onChange={(e) => set(e.target.files?.[0] ?? null)}
+        onChange={(e) => {
+          set(e.target.files?.[0] ?? null);
+          // 같은 파일을 다시 선택해도 onChange가 발생하도록 초기화
+          e.target.value = "";
+        }}
       />
       {file ? (
         <FileSpreadsheet className="size-8 text-amber-400" />
