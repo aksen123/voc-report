@@ -52,8 +52,17 @@ function readSheet(wb: XLSX.WorkBook, sheetName: string, headerKeys: string[]) {
   const headerRow = data.findIndex((r) => headerKeys.every((k) => r.some(isHeader(k))));
   const i = headerRow >= 0 ? headerRow : data.findIndex((r) => r.some((v) => norm(v)));
   if (i < 0) throw Error(`${sheetName} 시트에 데이터가 없습니다.`);
-  return { headers: data[i].map(norm), data: data.slice(i + 1) };
+  // 헤더 위 제목 행 텍스트 (날짜가 없을 때 월 추출용)
+  const title = data.slice(0, i).flat().map(norm).filter(Boolean).join(" ");
+  return { headers: data[i].map(norm), data: data.slice(i + 1), title };
 }
+
+// "2026-11-03", "2026. 11월" 등에서 연·월 추출
+const periodOf = (v: string) => {
+  const m = v.match(/(\d{4})\s*[-./년]\s*(\d{1,2})/);
+  return m ? `${m[1]}. ${m[2].padStart(2, "0")}월` : "";
+};
+const looksLikeDate = (v: string) => /\d{1,4}\s*[-./년]\s*\d{1,2}/.test(v);
 
 const findSheet = (wb: XLSX.WorkBook, preferredName: string, fallbackIndex: number) =>
   wb.SheetNames.find((name) => head(name) === head(preferredName)) ??
@@ -318,6 +327,7 @@ export default function Home() {
     [rows, setRows] = useState<R[]>([]),
     [as, setAs] = useState<A[]>([]),
     [enterprisePartners, setEnterprisePartners] = useState<string[]>([]),
+    [titlePeriod, setTitlePeriod] = useState(""),
     [msg, setMsg] = useState(""),
     [sum, setSum] = useState<Record<string, string>>({});
   const partners = useMemo(() => {
@@ -361,6 +371,7 @@ export default function Home() {
       setRows(s);
       setAs(a);
       setEnterprisePartners(enterprise);
+      setTitlePeriod(periodOf(r1.title));
       const u = [
         ...new Set(
           s
@@ -369,9 +380,16 @@ export default function Home() {
         ),
       ];
       const teamInfo = `전체 ${all.length}건 중 팀원(${team.join(", ")}) 상담 ${s.length}건을 확인했습니다.`;
+      const badDates = s.map((r) => r.상담일자).filter((v) => v && !looksLikeDate(v));
+      const warnings = [
+        u.length ? `확인할 상담구분: ${u.join(", ")}` : "",
+        badDates.length
+          ? `⚠ 상담일시 열에 날짜가 아닌 값이 ${badDates.length}건 있습니다 (예: ${[...new Set(badDates)].slice(0, 3).join(", ")}). 원본 파일의 상담일시 열을 확인해주세요.`
+          : "",
+      ].filter(Boolean);
       setMsg(
-        u.length
-          ? `${teamInfo}\n확인할 상담구분: ${u.join(", ")}`
+        warnings.length
+          ? `${teamInfo}\n${warnings.join("\n")}`
           : `${teamInfo} 대기업 협력사 ${enterprise.length}개를 불러왔습니다.`,
       );
     } catch (e) {
@@ -381,9 +399,9 @@ export default function Home() {
     }
   }
   function download() {
-    const d = rows.find((r) => r.상담일자)?.상담일자 ?? "",
-      m = d.match(/(\d{4})[-./년\s]+(\d{1,2})/),
-      period = m ? `${m[1]}. ${String(m[2]).padStart(2, "0")}월` : "월간",
+    // 상담일시에서 월을 못 찾으면 원본 제목("2026. 11월 상담이력관리")에서 가져옴
+    const period =
+        rows.map((r) => periodOf(r.상담일자)).find(Boolean) || titlePeriod || "월간",
       wb = XLSX.utils.book_new();
     const allH = [
       "고객사명",
